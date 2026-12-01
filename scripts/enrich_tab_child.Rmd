@@ -1,0 +1,60 @@
+#### `r list_name`
+
+```{r enrichment-plot-contrast-tabs, fig.width=max(5, 5 * length(dotplot_list[[list_name]])), fig.height=7, warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c("list_name", "dotplot_list")
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "enrich_tab_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(list_name) != 1L || is.na(list_name) || !nzchar(list_name)) {
+  stop("list_name must be one non-empty enrichment-list name.", call. = FALSE)
+}
+if (!is.list(dotplot_list) || is.null(names(dotplot_list))) {
+  stop("dotplot_list must be a named list.", call. = FALSE)
+}
+if (!list_name %in% names(dotplot_list)) {
+  stop(
+    "No entry named '", list_name, "' exists in dotplot_list. Available names: ",
+    paste(names(dotplot_list), collapse = ", "),
+    call. = FALSE
+  )
+}
+
+plots_for_list <- dotplot_list[[list_name]]
+if (inherits(plots_for_list, "ggplot")) {
+  plots_for_list <- list(plots_for_list)
+}
+if (!is.list(plots_for_list) || !length(plots_for_list)) {
+  cat("No enrichment plot was available for this result set.\n")
+} else {
+  valid_plot <- vapply(
+    plots_for_list,
+    function(x) inherits(x, c("ggplot", "grob", "gtable")),
+    logical(1)
+  )
+  if (!all(valid_plot)) {
+    stop(
+      "dotplot_list[['", list_name,
+      "']] contains unsupported plot objects at position(s): ",
+      paste(which(!valid_plot), collapse = ", "),
+      call. = FALSE
+    )
+  }
+
+  arranged_plot <- ggpubr::ggarrange(
+    plotlist = plots_for_list,
+    nrow = 1,
+    ncol = length(plots_for_list),
+    labels = "AUTO"
+  )
+  print(arranged_plot)
+}
+```

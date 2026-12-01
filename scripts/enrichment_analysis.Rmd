@@ -1,0 +1,230 @@
+---
+title: "Enrichment analysis of user-generated gene lists"
+code_author: "Louie van de Lagemaat"
+author: "`r params$author_details`"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  author_details: ""
+  tt_xlsx: ""
+  symbol_col: "symbol"
+  lfc_col: "logFC"
+  lfc_thresh: 0
+  padj_col: "padj"
+  fdr_thresh: 0.25
+  ranking_col: "logFC"
+  min_ovlp: 3
+  max_plot_cats: 50
+  msig_org: "Xenopus tropicalis"
+  msig_cats: "C2,C5,H"
+  kegg_org: "xtr"
+  org_db: "org.Xtropicalis.eg.db"
+  ncbi_key: "GID"
+  enr_pdf: "../results/enrichment/enr.pdf"
+  rmd_dir: "/uoa/scratch/shared/cgebm/cgebm_pipelines"
+  proj_scripts_dir: "/uoa/home/s01lv1/sharedscratch/projects_reported/CGEBMPxxxA/scripts"
+  user_gene_lists_file: ""
+abstract2: ""
+---
+
+## Overview
+
+Enrichment analysis was performed on differential-expression worksheets whose names end in `_gene_table` or `_TT` in `r params$tt_xlsx`. The configured gene-level significance thresholds are absolute log2 fold change greater than `r params$lfc_thresh` and adjusted p-value below `r params$fdr_thresh`.
+
+```{r setup, include=FALSE}
+# Snapshot every render parameter immediately. The stable values are retained if
+# this analysis is later loaded in RStudio and `params` is recreated from YAML.
+required_parameter_names <- c(
+  "author_details", "tt_xlsx", "symbol_col", "lfc_col", "lfc_thresh",
+  "padj_col", "fdr_thresh", "ranking_col", "min_ovlp", "max_plot_cats",
+  "msig_org", "msig_cats", "kegg_org", "org_db", "ncbi_key",
+  "enr_pdf", "rmd_dir", "proj_scripts_dir", "user_gene_lists_file"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop(
+    "Missing required render parameters: ",
+    paste(missing_parameter_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+params_author_details <- as.character(params$author_details)
+params_tt_xlsx <- as.character(params$tt_xlsx)
+params_symbol_col <- as.character(params$symbol_col)
+params_lfc_col <- as.character(params$lfc_col)
+params_lfc_thresh <- as.numeric(params$lfc_thresh)
+params_padj_col <- as.character(params$padj_col)
+params_fdr_thresh <- as.numeric(params$fdr_thresh)
+params_ranking_col <- as.character(params$ranking_col)
+params_min_ovlp <- as.integer(params$min_ovlp)
+params_max_plot_cats <- as.integer(params$max_plot_cats)
+params_msig_org <- as.character(params$msig_org)
+params_msig_cats <- as.character(params$msig_cats)
+params_kegg_org <- as.character(params$kegg_org)
+params_org_db <- as.character(params$org_db)
+params_ncbi_key <- as.character(params$ncbi_key)
+params_enr_pdf <- as.character(params$enr_pdf)
+params_rmd_dir <- as.character(params$rmd_dir)
+params_proj_scripts_dir <- as.character(params$proj_scripts_dir)
+params_user_gene_lists_file <- as.character(params$user_gene_lists_file)
+params_do_enrichment <- "true"
+
+pipeline_parameters <- list(
+  author_details = params_author_details,
+  tt_xlsx = params_tt_xlsx,
+  symbol_col = params_symbol_col,
+  lfc_col = params_lfc_col,
+  lfc_thresh = params_lfc_thresh,
+  padj_col = params_padj_col,
+  fdr_thresh = params_fdr_thresh,
+  ranking_col = params_ranking_col,
+  min_ovlp = params_min_ovlp,
+  max_plot_cats = params_max_plot_cats,
+  msig_org = params_msig_org,
+  msig_cats = params_msig_cats,
+  kegg_org = params_kegg_org,
+  org_db = params_org_db,
+  ncbi_key = params_ncbi_key,
+  enr_pdf = params_enr_pdf,
+  rmd_dir = params_rmd_dir,
+  proj_scripts_dir = params_proj_scripts_dir,
+  user_gene_lists_file = params_user_gene_lists_file
+)
+
+numeric_parameters <- c(
+  lfc_thresh = params_lfc_thresh,
+  fdr_thresh = params_fdr_thresh,
+  min_ovlp = params_min_ovlp,
+  max_plot_cats = params_max_plot_cats
+)
+if (any(!is.finite(numeric_parameters))) {
+  stop("Numeric enrichment parameters must be finite.", call. = FALSE)
+}
+if (params_lfc_thresh < 0) stop("lfc_thresh must be non-negative.", call. = FALSE)
+if (params_fdr_thresh <= 0 || params_fdr_thresh > 1) stop("fdr_thresh must lie in (0, 1].", call. = FALSE)
+if (params_min_ovlp < 1L) stop("min_ovlp must be at least 1.", call. = FALSE)
+if (params_max_plot_cats < 1L) stop("max_plot_cats must be at least 1.", call. = FALSE)
+if (!file.exists(params_tt_xlsx)) stop("Differential-expression workbook not found: ", params_tt_xlsx, call. = FALSE)
+if (nzchar(params_user_gene_lists_file) && !file.exists(params_user_gene_lists_file)) {
+  stop("User gene-list file not found: ", params_user_gene_lists_file, call. = FALSE)
+}
+
+knitr::opts_chunk$set(
+  fig.keep = "high",
+  fig.show = "asis",
+  echo = FALSE,
+  message = FALSE,
+  warning = NA,
+  results = FALSE,
+  fig.width = 6,
+  fig.height = 6,
+  fig.path = "figure-html/"
+)
+knitr::opts_knit$set(
+  root.dir = dirname(params_enr_pdf),
+  base.dir = dirname(params_enr_pdf)
+)
+options(knitr.duplicate.label = "allow")
+dir.create(dirname(params_enr_pdf), recursive = TRUE, showWarnings = FALSE)
+
+if (!requireNamespace("openxlsx", quietly = TRUE)) {
+  stop("The openxlsx package is required to read the input workbook.", call. = FALSE)
+}
+```
+
+```{r prepare-enrichment-interface, include=FALSE}
+# Object names below constitute the established enrichment_child.Rmd interface.
+symbol_col <- params_symbol_col
+lfc_col <- params_lfc_col
+lfc_thresh <- params_lfc_thresh
+padj_col <- params_padj_col
+fdr_thresh <- params_fdr_thresh
+ranking_col <- params_ranking_col
+min_ovlp <- params_min_ovlp
+plot_hills <- FALSE
+max_plot_cats <- params_max_plot_cats
+msig_org <- params_msig_org
+kegg_org <- params_kegg_org
+org_db <- params_org_db
+ncbi_key <- params_ncbi_key
+enr_pdf <- params_enr_pdf
+proj_dir <- params_proj_scripts_dir
+msig_cats0 <- trimws(strsplit(params_msig_cats, ",", fixed = TRUE)[[1]])
+msig_cats0 <- unique(msig_cats0[nzchar(msig_cats0)])
+
+sheet_names <- openxlsx::getSheetNames(params_tt_xlsx)
+selected_sheets <- grep("(_gene_table|_TT)$", sheet_names, value = TRUE)
+if (!length(selected_sheets)) {
+  stop(
+    "No worksheets ending in '_gene_table' or '_TT' were found in: ",
+    params_tt_xlsx,
+    call. = FALSE
+  )
+}
+
+xlsx_tt <- stats::setNames(
+  lapply(selected_sheets, function(sheet_name) {
+    table <- openxlsx::read.xlsx(
+      params_tt_xlsx,
+      sheet = sheet_name,
+      colNames = TRUE,
+      check.names = FALSE
+    )
+    if (!nrow(table)) {
+      stop("Selected worksheet contains no rows: ", sheet_name, call. = FALSE)
+    }
+    required_columns <- unique(c(symbol_col, lfc_col, padj_col))
+    if (nzchar(ranking_col)) required_columns <- unique(c(required_columns, ranking_col))
+    missing_columns <- setdiff(required_columns, names(table))
+    if (length(missing_columns)) {
+      stop(
+        "Worksheet '", sheet_name, "' is missing columns: ",
+        paste(missing_columns, collapse = ", "),
+        call. = FALSE
+      )
+    }
+    table
+  }),
+  selected_sheets
+)
+
+enrichment_child_path <- file.path(
+  params_rmd_dir,
+  "..", "..",
+  "enrichment_pipeline",
+  "scripts",
+  "enrichment_child.Rmd"
+)
+if (!file.exists(enrichment_child_path)) {
+  stop("Enrichment child document not found: ", enrichment_child_path, call. = FALSE)
+}
+```
+
+The workbook supplied `r length(xlsx_tt)` differential-expression table(s): `r paste(names(xlsx_tt), collapse = ", ")`.
+
+```{r enrichment-child, results='asis', warning=NA, message=FALSE, echo=FALSE}
+cat(
+  knitr::knit_child(
+    enrichment_child_path,
+    quiet = TRUE,
+    envir = knitr::knit_global()
+  ),
+  sep = "\n"
+)
+```
+
+---
+
+## Library versions
+
+```{r session-info, results='markup'}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

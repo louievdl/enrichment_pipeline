@@ -1,0 +1,290 @@
+---
+title: "CNET and enrichment-map plots from saved enrichment objects"
+code_author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    self_contained: true
+    toc: true
+    toc_depth: 2
+params:
+  config_file: "./extra_enr_plots_config.txt"
+---
+
+This standalone report loads enrichment objects saved by the enrichment pipeline and creates supplementary enrichment-map and category-network PDFs. Knit it from the directory containing the configuration file, or supply an explicit `config_file` path.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+params_config_file <- normalizePath(
+  params$config_file,
+  winslash = "/",
+  mustWork = TRUE
+)
+config_dir <- dirname(params_config_file)
+knitr::opts_knit$set(root.dir = config_dir, base.dir = config_dir)
+
+required_packages <- c("openxlsx", "clusterProfiler", "enrichplot", "ggplot2", "ggrepel")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Required packages are unavailable: ", paste(missing_packages, collapse = ", "), call. = FALSE)
+}
+```
+
+## Configuration
+
+```{r load-configuration, include=FALSE}
+read_config <- function(path) {
+  lines <- readLines(path, warn = FALSE)
+  lines <- trimws(sub("#.*$", "", lines))
+  lines <- lines[nzchar(lines)]
+  if (!length(lines)) stop("The configuration file is empty: ", path, call. = FALSE)
+
+  parse_line <- function(line) {
+    if (grepl("=", line, fixed = TRUE)) {
+      parts <- strsplit(line, "=", fixed = TRUE)[[1]]
+      key <- trimws(parts[1])
+      value <- trimws(paste(parts[-1], collapse = "="))
+    } else {
+      match <- regexec("^([^[:space:]]+)[[:space:]]+(.+)$", line)
+      parts <- regmatches(line, match)[[1]]
+      if (length(parts) != 3L) stop("Malformed configuration line: ", line, call. = FALSE)
+      key <- trimws(parts[2]); value <- trimws(parts[3])
+    }
+    value <- sub('^"(.*)"$', "\\1", value)
+    value <- sub("^'(.*)'$", "\\1", value)
+    c(key = key, value = value)
+  }
+  entries <- lapply(lines, parse_line)
+  keys <- vapply(entries, `[[`, character(1), "key")
+  values <- vapply(entries, `[[`, character(1), "value")
+  if (anyDuplicated(keys)) stop("Configuration keys must be unique: ", paste(unique(keys[duplicated(keys)]), collapse = ", "), call. = FALSE)
+  stats::setNames(as.list(values), keys)
+}
+
+resolve_config_path <- function(path, base_dir) {
+  if (!nzchar(path)) return("")
+  candidate <- if (grepl("^(/|[A-Za-z]:[/\\\\])", path)) path else file.path(base_dir, path)
+  normalizePath(candidate, winslash = "/", mustWork = FALSE)
+}
+
+config <- read_config(params_config_file)
+required_keys <- c(
+  "rda_file", "top_table_xlsx_file", "top_table_sheet_no",
+  "ranking_col", "ranking_col_label", "symbol_col",
+  "n_cats", "n_genes_cnet", "enr_pdf"
+)
+missing_keys <- setdiff(required_keys, names(config))
+if (length(missing_keys)) stop("Missing configuration keys: ", paste(missing_keys, collapse = ", "), call. = FALSE)
+
+rda_file <- resolve_config_path(config$rda_file, config_dir)
+top_table_xlsx_file <- resolve_config_path(config$top_table_xlsx_file, config_dir)
+top_table_sheet_no <- suppressWarnings(as.integer(config$top_table_sheet_no))
+ranking_col <- config$ranking_col
+ranking_col_label <- config$ranking_col_label
+symbol_col <- config$symbol_col
+n_cats <- suppressWarnings(as.integer(config$n_cats))
+n_genes_cnet <- suppressWarnings(as.integer(config$n_genes_cnet))
+enr_pdf <- resolve_config_path(config$enr_pdf, config_dir)
+
+if (!file.exists(rda_file)) stop("Enrichment RDA file not found: ", rda_file, call. = FALSE)
+if (!file.exists(top_table_xlsx_file)) stop("Top-table workbook not found: ", top_table_xlsx_file, call. = FALSE)
+if (is.na(top_table_sheet_no) || top_table_sheet_no < 1L) stop("top_table_sheet_no must be a positive integer.", call. = FALSE)
+if (is.na(n_cats) || n_cats < 1L) stop("n_cats must be a positive integer.", call. = FALSE)
+if (is.na(n_genes_cnet) || n_genes_cnet < 1L) stop("n_genes_cnet must be a positive integer.", call. = FALSE)
+if (!nzchar(ranking_col) || !nzchar(ranking_col_label) || !nzchar(symbol_col) || !nzchar(enr_pdf)) stop("Ranking, symbol, label and output configuration values must be non-empty.", call. = FALSE)
+
+dir.create(dirname(enr_pdf), recursive = TRUE, showWarnings = FALSE)
+analysis_parameters <- list(
+  config_file = params_config_file, rda_file = rda_file,
+  top_table_xlsx_file = top_table_xlsx_file,
+  top_table_sheet_no = top_table_sheet_no, ranking_col = ranking_col,
+  ranking_col_label = ranking_col_label, symbol_col = symbol_col,
+  n_cats = n_cats, n_genes_cnet = n_genes_cnet, enr_pdf = enr_pdf
+)
+```
+
+Configuration was loaded from `r params_config_file`.
+
+## Load enrichment results
+
+```{r load-data, include=FALSE}
+loaded_names <- load(rda_file, envir = environment())
+if (!"enr_objs" %in% loaded_names || !exists("enr_objs", inherits = FALSE)) stop("The RDA file does not contain an object named enr_objs.", call. = FALSE)
+if (!is.list(enr_objs) || !length(enr_objs) || is.null(names(enr_objs))) stop("enr_objs must be a non-empty named list.", call. = FALSE)
+
+top_table <- openxlsx::read.xlsx(top_table_xlsx_file, sheet = top_table_sheet_no, colNames = TRUE, check.names = FALSE)
+missing_columns <- setdiff(c(ranking_col, symbol_col), names(top_table))
+if (length(missing_columns)) stop("Top table is missing columns: ", paste(missing_columns, collapse = ", "), call. = FALSE)
+
+gene_ranking <- suppressWarnings(as.numeric(top_table[[ranking_col]]))
+gene_symbols <- as.character(top_table[[symbol_col]])
+keep_rank <- is.finite(gene_ranking) & !is.na(gene_symbols) & nzchar(gene_symbols)
+if (!any(keep_rank)) stop("No usable ranking values and symbols were found.", call. = FALSE)
+gene_ranking <- gene_ranking[keep_rank]
+names(gene_ranking) <- make.unique(gene_symbols[keep_rank])
+gene_ranking <- gene_ranking[order(abs(gene_ranking), decreasing = TRUE)]
+```
+
+Loaded `r length(enr_objs)` enrichment object(s): `r paste(names(enr_objs), collapse = ", ")`.
+
+## Generate supplementary plots
+
+```{r create-plots, include=FALSE}
+normalise_descriptions <- function(enrichment_object) {
+  descriptions <- gsub("_", " ", enrichment_object@result$Description, fixed = TRUE)
+  if (length(descriptions) && all(descriptions == toupper(descriptions), na.rm = TRUE)) descriptions <- tolower(descriptions)
+  enrichment_object@result$Description <- vapply(
+    descriptions,
+    function(x) paste(strwrap(x, width = 20), collapse = "\n"),
+    character(1)
+  )
+  enrichment_object
+}
+
+adjust_repel_layers <- function(plot, include_extended = FALSE) {
+  indices <- which(vapply(plot$layers, function(layer) inherits(layer$geom, "GeomTextRepel"), logical(1)))
+  for (index in indices) {
+    plot$layers[[index]]$aes_params$lineheight <- 0.75
+    plot$layers[[index]]$geom_params$lineheight <- 0.75
+    if (include_extended) {
+      plot$layers[[index]]$geom_params$max.overlaps <- Inf
+      plot$layers[[index]]$geom_params$max.time <- 5
+      plot$layers[[index]]$geom_params$max.iter <- 20000
+      plot$layers[[index]]$geom_params$force <- 2
+      plot$layers[[index]]$geom_params$direction <- "both"
+    }
+  }
+  plot
+}
+
+emap_pdf <- sub("\\.pdf$", "_emap_plots.pdf", enr_pdf, ignore.case = TRUE)
+cnet_pdf <- sub("\\.pdf$", "_cnet_plots.pdf", enr_pdf, ignore.case = TRUE)
+if (identical(emap_pdf, enr_pdf)) emap_pdf <- paste0(enr_pdf, "_emap_plots.pdf")
+if (identical(cnet_pdf, enr_pdf)) cnet_pdf <- paste0(enr_pdf, "_cnet_plots.pdf")
+
+emap_device <- grDevices::pdf(emap_pdf, height = 6, width = 6, onefile = TRUE)
+on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+cnet_device <- grDevices::pdf(cnet_pdf, height = 6, width = 6, onefile = TRUE)
+on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+plot_status <- list()
+
+for (enrichment_name in names(enr_objs)) {
+  enrichment_object <- enr_objs[[enrichment_name]]
+  status <- list(emap = "not attempted", cnet = "not attempted")
+
+  if (!methods::is(enrichment_object, c("enrichResult", "gseaResult"))) {
+    warning("Skipping unsupported object '", enrichment_name, "' of class ", paste(class(enrichment_object), collapse = "/"))
+    plot_status[[enrichment_name]] <- status
+    next
+  }
+  if (!nrow(enrichment_object@result)) {
+    warning("Skipping empty enrichment object: ", enrichment_name)
+    plot_status[[enrichment_name]] <- status
+    next
+  }
+  enrichment_object <- normalise_descriptions(enrichment_object)
+  if (nrow(as.data.frame(enrichment_object)) < 3L) {
+    enrichment_object@pvalueCutoff <- 1
+    enrichment_object@qvalueCutoff <- 1
+  }
+
+  enrichment_object <- tryCatch(
+    enrichplot::pairwise_termsim(enrichment_object),
+    error = function(error) {
+      warning("Term similarity failed for ", enrichment_name, ": ", conditionMessage(error))
+      NULL
+    }
+  )
+  if (is.null(enrichment_object)) {
+    plot_status[[enrichment_name]] <- status
+    next
+  }
+
+  grDevices::dev.set(emap_device)
+  status$emap <- tryCatch({
+    map_plot <- enrichplot::emapplot(enrichment_object, showCategory = n_cats, size_edge = 2, node_label = "none")
+    map_plot <- map_plot +
+      ggrepel::geom_text_repel(
+        data = map_plot$data,
+        ggplot2::aes(x = .data$x, y = .data$y, label = .data$label),
+        seed = 123, max.overlaps = Inf, force = 2, max.time = 5, max.iter = 20000
+      ) +
+      ggplot2::ggtitle(enrichment_name) +
+      ggplot2::theme(text = ggplot2::element_text(lineheight = 0.8)) +
+      ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0.3, 0.3)))
+    print(adjust_repel_layers(map_plot))
+    "created"
+  }, error = function(error) paste("failed:", conditionMessage(error)))
+
+  list_column <- intersect(c("core_enrichment", "geneID"), names(enrichment_object@result))
+  if (!length(list_column)) {
+    status$cnet <- "failed: no core_enrichment or geneID column"
+    plot_status[[enrichment_name]] <- status
+    next
+  }
+  rows_to_use <- seq_len(min(n_cats, nrow(enrichment_object@result)))
+  genes_in_categories <- unique(unlist(strsplit(as.character(enrichment_object@result[rows_to_use, list_column[1]]), "/", fixed = TRUE)))
+  ranked_category_genes <- gene_ranking[names(gene_ranking) %in% genes_in_categories]
+  ranked_category_genes <- ranked_category_genes[order(abs(ranked_category_genes), decreasing = TRUE)]
+  if (!length(ranked_category_genes)) {
+    status$cnet <- "failed: no ranked genes overlap displayed categories"
+    plot_status[[enrichment_name]] <- status
+    next
+  }
+  threshold_index <- min(length(ranked_category_genes), n_genes_cnet)
+  ranking_threshold <- abs(ranked_category_genes[[threshold_index]])
+
+  grDevices::dev.set(cnet_device)
+  status$cnet <- tryCatch({
+    network_plot <- enrichplot::cnetplot(
+      enrichment_object,
+      showCategory = n_cats,
+      foldChange = gene_ranking,
+      fc_threshold = ranking_threshold,
+      node_label = "all"
+    ) +
+      ggplot2::scale_colour_gradient2(
+        name = ranking_col_label,
+        low = "#004080", mid = "lightyellow", high = "darkred"
+      ) +
+      ggplot2::ggtitle(enrichment_name)
+    print(adjust_repel_layers(network_plot, include_extended = TRUE))
+    "created"
+  }, error = function(error) paste("failed:", conditionMessage(error)))
+
+  plot_status[[enrichment_name]] <- status
+}
+
+grDevices::dev.set(cnet_device); grDevices::dev.off()
+grDevices::dev.set(emap_device); grDevices::dev.off()
+```
+
+## Plot status
+
+```{r plot-status, echo=FALSE}
+status_table <- do.call(
+  rbind,
+  lapply(names(plot_status), function(name) {
+    data.frame(
+      enrichment_object = name,
+      enrichment_map = plot_status[[name]]$emap,
+      category_network = plot_status[[name]]$cnet,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+knitr::kable(status_table)
+```
+
+Outputs:
+
+- enrichment-map PDF: `r emap_pdf`
+- category-network PDF: `r cnet_pdf`
+
+## Session information
+
+```{r session-info}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

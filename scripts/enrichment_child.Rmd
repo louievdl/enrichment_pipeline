@@ -1,0 +1,591 @@
+
+```{r enrichment methods, results='asis', warning=NA, message=FALSE, echo=FALSE, error=FALSE}
+cat("\n\n## Enrichment analysis {.tabset}\n\n")
+cat(sep = "", "For all enrichment analyses, genes and categories were considered significant for FDR < ", fdr_thresh, ". For list enrichment, genes were required to show absolute log2 fold change greater than ", lfc_thresh, ". Where relevant, enrichment analyses were also carried out on gene rankings based on likelihood ratios signed in the same direction as log fold changes. Enrichment results were only retained if there were at least 3 genes supporting the enrichment. Gene Ontology list enrichment analysis was carried out using gene symbols from gene differential expression tables. ", ifelse(kegg_org != "x" & org_db != "x", paste0("KEGG pathway enrichment analysis was carried out using the species term ", kegg_org, " after conversion of gene symbols to NCBI gene IDs using the organism-specific R library ", org_db, "."), ""), ifelse(msig_org != "x", paste0("Analysis of the Molecular Signatures Database was carried out using the organism search string: ", msig_org, "."), ""), "Note that where list enrichment analyses involved fewer than 10 genes, the top 100 most significant gene symbols were analysed instead and further divided into up- and down-regulated gene lists. Up to 10 most significant enriched categories are shown in dot-plots below and accompanying pdf files with the prefix enr_, but full enrichment results, including genes constituting the enrichment, are found in accompanying Excel files with the prefix enr_.\n\n")
+```
+
+```{r enrichment analysis, results='asis', warning=NA, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "xlsx_tt", "symbol_col", "ranking_col", "lfc_col", "padj_col",
+  "msig_org", "kegg_org", "org_db", "ncbi_key", "min_ovlp",
+  "lfc_thresh", "fdr_thresh", "max_plot_cats", "enr_pdf",
+  "proj_dir", "plot_hills", "msig_cats0",
+  "params_rmd_dir", "params_user_gene_lists_file"
+)
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "enrichment_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+required_packages <- c(
+  "openxlsx", "dplyr", "DOSE", "enrichplot", "clusterProfiler",
+  "msigdbr", "retry", "callr", "BiocParallel"
+)
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (org_db != "x" && !requireNamespace(org_db, quietly = TRUE)) {
+  missing_packages <- c(missing_packages, org_db)
+}
+if (length(missing_packages)) {
+  stop(
+    "Required enrichment packages are unavailable: ",
+    paste(unique(missing_packages), collapse = ", "),
+    ". Install them in the pipeline image before rendering.",
+    call. = FALSE
+  )
+}
+
+if (!is.list(xlsx_tt) || !length(xlsx_tt)) {
+  stop("xlsx_tt must be a non-empty named list of differential-expression tables.", call. = FALSE)
+}
+if (is.null(params_user_gene_lists_file)) params_user_gene_lists_file <- ""
+
+enrichment_output_dir <- dirname(enr_pdf)
+dir.create(enrichment_output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# note that params_rmd_dir is as it is defined in the calling Rmd document. relative to the calling doc, enrich_tab_child.Rmd is located in ./../../enrichment_pipeline/scripts/
+
+# somehow calling the child in the chunk header here doesn't share the environment with the child
+#load(paste0(params_proj_scripts_dir, "/", sub("\\.pdf$", ".rda", params_out_pdf)))
+#cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir,'/enrich_child.Rmd'), quiet = T, envir = knitr::knit_global())) # not functioning
+#sink(stderr()); print(paste0("working dir before knitting enrich_child.Rmd: ", getwd())); print("opts_knit"); print(knitr::opts_knit$get()); print("environment"); print(ls()); sink()
+
+#cat(sep = "\n", knitr::knit_child("enrich_child.Rmd", quiet = T)) # didn't work
+# this original R script was being told:
+
+#$SCRIPT_DIR/run_enrichments.sh $TT_XLSX symbol sign_lr pval padj \
+#        "$MSIG_ORG_STR" $KEGG_ORG_STR $ORG_DB $ORG_DB_NCBIKEY 3 $FDR_THRESH 50 \
+#        $ENR_PDF $SCRIPT_DIR $PROJ_SCRIPT_DIR
+
+#if (!require("codetools")) { install.packages("codetools", repos = "https://cloud.r-project.org") }
+#if (!require("openxlsx")) { install.packages("openxlsx", repos = "https://cloud.r-project.org") }
+suppressPackageStartupMessages(library(openxlsx))
+#library(UpSetR)
+#if (!require("tidyverse")) { install.packages("tidyverse", repos = "https://cloud.r-project.org") } # tidyverse dep on installation of "harfbuzz", "freetype2", "fribidi" (via conda?)
+suppressPackageStartupMessages(library(tidyverse))
+tmp <- gc()
+do_gsea <- T
+
+#Args <- commandArgs(T)
+if (F) {
+  print(Sys.getenv("R_USER_CACHE_DIR"))
+  print(rappdirs::user_cache_dir())
+  print(AnnotationHub::getAnnotationHubOption("CACHE"))
+  print(.libPaths())
+}
+
+
+################################################################################################################
+### THE FOLLOWING VARIABLES GOVERN ENRICHMENT ANALYSIS. THEY SHOULD BE SET BEFORE THIS CHILD DOC IS CALLED #####
+#
+#symbol_col <- "symbol"   #Args[2]
+#ranking_col <- "sign_lr" #Args[3]
+#lfc_col <- "log2FoldChange"
+#padj_col <- "padj"       #Args[5]
+#msig_org <- params_msig_org #Args[6]
+#kegg_org <- params_kegg_org #Args[7]
+#org_db <- params_org_db  #Args[8]
+#ncbi_key <- params_ncbi_key #Args[9] # ENTREZID
+#min_ovlp <- 3            #as.integer(Args[10])
+#fdr_thresh <- params_fdr_thresh #as.numeric(Args[11]) # 0.25
+#max_plot_cats <- 50      #as.integer(Args[12])
+#enr_pdf <- paste0(params_proj_scripts_dir, "/", gsub("^...results.out", "../results/enrichment/enr", params_out_pdf)) #Args[13] # ### PASTE ADDED BECAUSE RENDER SEEMS CONFUSED WHICH DIR TO PUT THINGS IN
+#proj_dir <- params_proj_scripts_dir #Args[14]
+#
+#plot_hills <- FALSE # want GSEA hill plots?
+#
+################################################################################################################
+
+#cat(paste0("in_xlsx: ", in_xlsx,
+#cat(paste0("symbol_col: ", symbol_col, "\nranking_col: ", ranking_col, "\npadj_col: ", padj_col, "\nmsig_org: ", msig_org, "\nkegg_org: ", kegg_org, "\norg_db: ", org_db, "\nncbi_key: ", ncbi_key, "\nmin_ovlp: ", min_ovlp, "\nlfc_thresh: ", lfc_thresh, "\nfdr_thresh: ", fdr_thresh, "\nmax_plot_cats: ", max_plot_cats, "\nenr_pdf: ", enr_pdf, "\nproj_dir: ", proj_dir, "\n"))
+
+#xlsx_wb <- loadWorkbook(file = in_xlsx) # get names of sheets from here
+gene_table_names <- grep("_(gene_table|TT)$", names(xlsx_tt), value = TRUE) # names(xlsx_wb), value = T)
+if (length(gene_table_names) == 0) stop("Error, no sheets with names ending in '_gene_table' or '_TT'")
+
+#make table of sig genes, and analyse GSEA of gene names from gene_table
+library(DOSE)
+library(enrichplot)
+library(clusterProfiler) # v4.6.2 as of 20230529
+if (org_db != "x") library(org_db, character.only = T);
+library(msigdbr) # version 7.5.1 as of 20230529
+options(timeout = 600) # http timeout set to 10min due to enrichKEGG errors
+library(retry) # for enrichKEGG failures
+library(callr) # for function 'r', which will do calculations in a separate R process and release all memory when done
+
+# handle ranking_col == ""
+if (ranking_col == "") {
+  ranking_col <- "xxxxxxxxxx"
+}
+
+for (read_sheet in gene_table_names) {
+  tmp <- gc()
+  #print(read_sheet)
+  this_contrast <- sub("_(gene_table|TT)$", "", read_sheet)
+  this_contrast_fname <- gsub("[^A-Za-z0-9._-]+", "_", this_contrast)
+  dotplot_list <- list()
+  enr_objs <- list()
+  #tmp <- read.xlsx(in_xlsx, sheet = read_sheet) # read by name
+  tmp <- xlsx_tt[[read_sheet]]
+  if ("symbol" %in% colnames(tmp) & symbol_col != "symbol") { # 'symbol' exists in cols, but isn't the col we want, so rename it.
+    colnames(tmp)[which(colnames(tmp) == "symbol")] <- "symbol_other"
+  }
+  colnames(tmp)[which(colnames(tmp) == symbol_col)] <- "symbol"
+
+  # create a ranking_col in case none has been defined to simplify code below
+  if (ranking_col == "xxxxxxxxxx") {
+    tmp$xxxxxxxxxx <- runif(nrow(tmp)) - 0.5 # random numbers from -0.5 to 0.5
+  }
+
+  # symbols and entrezids for gsea enrichment
+
+  gene_list_sym <- tmp[, ranking_col]
+  gene_list_sym <- rank(abs(gene_list_sym))*sign(gene_list_sym) # use ranks, not the ranking col statistic. later, use with default GSEA exponent 1.0
+
+  names(gene_list_sym) <- make.unique(tmp$symbol)
+  gene_list_sym <- sort(gene_list_sym, decreasing = T)
+
+  gene_list_conv_table <- if (org_db != "x") bitr(names(gene_list_sym), fromType = "SYMBOL", toType = ncbi_key, OrgDb = org_db) else
+    data.frame(SYMBOL = names(gene_list_sym), ENTREZID = NA_character_, stringsAsFactors = FALSE)
+  gene_list_entrez_ids <- gene_list_conv_table[match(names(gene_list_sym), gene_list_conv_table$SYMBOL), ncbi_key]
+  gene_list_entrez <- gene_list_sym
+  gene_list_entrez <- gene_list_entrez[which(!is.na(gene_list_entrez_ids))]
+  names(gene_list_entrez) <- gene_list_entrez_ids[which(!is.na(gene_list_entrez_ids))]
+
+  # symbols and entrezids with expr up for list enrichment, detected by lfc and fdr only
+
+  # calculate gene universe
+
+  gene_list_name_ext <- ""
+  tmp$entrez_id <- gene_list_conv_table[match(tmp$symbol, gene_list_conv_table$SYMBOL), ncbi_key]
+  entrez_de <- tmp$entrez_id[which(abs(tmp[,lfc_col]) > lfc_thresh & tmp[,padj_col] < fdr_thresh & !is.na(tmp$entrez_id))]
+  entrez_universe <- tmp$entrez_id[which(!is.na(tmp$entrez_id))]
+  symbol_de <- tmp$symbol[which(abs(tmp[,lfc_col]) > lfc_thresh & tmp[,padj_col] < fdr_thresh)]
+  symbol_universe <- tmp$symbol
+  if (length(entrez_de) < 10 & ranking_col != "xxxxxxxxxx") { # ranking_col was specified but overall there are fewer than 10 DEGs; note there could be >10 DEGs all in one direction
+    gene_list_name_ext <- "TOP_100_" # set flag
+  }
+
+  # symbols and entrezids with expr up for list enrichment
+  if (gene_list_name_ext == "TOP_100_") { # we're using top 100 DE genes.
+    entrez_de <- tmp$entrez_id[which(rank(-tmp[,ranking_col]) <= 100 & !is.na(tmp$entrez_id))]
+    symbol_de <- tmp$symbol[which(rank(-tmp[,ranking_col]) <= 100 & !is.na(tmp$symbol))]
+  } else { # we either have enough genes to use lfc/fdr thresh or there was no ranking col, so we cannot use top100. Either due to bias or lack of significance there might be 0 DE genes in one direction or other
+    entrez_de <- tmp$entrez_id[which(tmp[,lfc_col] > lfc_thresh & tmp[,padj_col] < fdr_thresh & !is.na(tmp$entrez_id))]
+    symbol_de <- tmp$symbol[which(tmp[,lfc_col] > lfc_thresh & tmp[,padj_col] < fdr_thresh & !is.na(tmp$symbol))]
+  }
+  entrez_up <- entrez_de # if no ranking col was defined, it is possible these will be zero-length
+  symbol_up <- symbol_de
+  sink(stderr()); print("enrichment of genes up "); print(symbol_de); sink()
+
+  # symbols and entrezids with expr down for list enrichment
+
+  if (gene_list_name_ext == "TOP_100_") { # we're using top 100 DE genes.
+    entrez_de <- tmp$entrez_id[which(rank(tmp[,ranking_col]) <= 100 & !is.na(tmp$entrez_id))]
+    symbol_de <- tmp$symbol[which(rank(tmp[,ranking_col]) <= 100 & !is.na(tmp$symbol))]
+  } else { # we either have enough genes to use lfc/fdr thresh or there was no ranking col, so we cannot use top100. Either due to bias or lack of significance there might be 0 DE genes in one direction or other
+    entrez_de <- tmp$entrez_id[which(tmp[,lfc_col] < -lfc_thresh & tmp[,padj_col] < fdr_thresh & !is.na(tmp$entrez_id))]
+    symbol_de <- tmp$symbol[which(tmp[,lfc_col] < -lfc_thresh & tmp[,padj_col] < fdr_thresh & !is.na(tmp$symbol))]
+  }
+  entrez_dn <- entrez_de
+  symbol_dn <- symbol_de
+  sink(stderr()); print("enrichment of genes down "); print(symbol_de); sink()
+
+
+
+
+  ### ENRICHMENT ANALYSES
+
+  ## GO ENRICHMENT USING R-SUPPLIED ANNOTATION DBS OF THE FORM org.Xx.eg.db
+
+  if (org_db != "x") {
+
+    pdf(sub("\\.pdf$", paste0(".", this_contrast_fname, ".go.pdf"), enr_pdf), height = 150/25.4, width = 150/25.4)
+    xlsx_g <- list()
+    dotplot_list[["GO"]] <- list()
+    set.seed(100)
+
+    # CLASSIC LIST-ENRICHMENT
+
+    for (change_dir in c("up", "dn")) {
+      entrez_changed <- get(paste0("entrez_", change_dir))
+      tryCatch({
+        x <- enrichGO(entrez_changed, OrgDb = org_db, keyType = ncbi_key, universe = entrez_universe, ont = "ALL", pvalueCutoff = fdr_thresh, qvalueCutoff = fdr_thresh)
+        x <- if (!is.null(x) & nrow(as.data.frame(x)) > 0) gsfilter(x = x, by = "Count", min = min_ovlp) else x
+        #p <- goplot(x, size = 6) # displays DAG with nodes coloured by p.adjust, but plotting is problematic if only one row in the table
+        #print(p)
+        if (nrow(as.data.frame(x)) > 0) {
+          p <- dotplot(x, showCategory = 10, font.size = 12, title = paste0("genes ", change_dir, " in ", this_contrast, ", GO list enrichment")) # Show 10 cats # by default, x-coord is GeneRatio, the fraction of sig genes in the category
+          print(p)
+          sheet_name <- paste0("ENR_GO_", gene_list_name_ext, "GENES_", toupper(change_dir))
+          sheet_name <- substr(sheet_name, 1, 30) # shouldn't be necessary
+          x@result$geneID <- sapply(strsplit(x@result$geneID, "/"), function(x) { y <- bitr(x, fromType = ncbi_key, toType = "SYMBOL", OrgDb = org_db); return(paste(y[,"SYMBOL"],collapse = "/")) })
+          enr_objs[[sheet_name]] <- x
+          x <- as.data.frame(x)
+          xlsx_g[[sheet_name]] <- x
+          dotplot_list[["GO"]][[change_dir]] <- p
+        }
+      },
+      error = function(e) {
+        print(e)
+      })
+      tmp <- gc()
+    }
+
+    # GSEA-STYLE ENRICHMENT
+
+    tryCatch({
+      if (!do_gsea) {
+        x <- data.frame()
+        print("INFO: GSEA not chosen for GO")
+      } else if (ranking_col == "xxxxxxxxxx") {
+        print("INFO: no ranking column was specified, skipping GSEA for GO")
+      } else if (length(table(gene_list_entrez)) < 0.1*length(gene_list_entrez)) {
+        # many equal ranks, probably indicative of 0s and 1s, so gsea won't work
+        x <- data.frame()
+        print("WARNING: Many equal ranks, number of unique rank values < 10% of the overal list length")
+      } else {
+        # do gsea calculations in a separate R process to prevent accumulation of temporary objects in memory
+        x <- r(function(gene_list_entrez, org_db, ncbi_key, fdr_thresh) {
+          library(clusterProfiler)
+          library(org_db, character.only = T)
+          options(timeout = 600)
+          gseGO(gene_list_entrez, OrgDb = org_db, keyType = ncbi_key, ont = "ALL", eps = 0, pvalueCutoff = fdr_thresh, BPPARAM = BiocParallel::MulticoreParam(workers = 4))
+        },
+        args = list(gene_list_entrez = gene_list_entrez, org_db = org_db, ncbi_key = ncbi_key, fdr_thresh = fdr_thresh))
+      }
+      if (nrow(as.data.frame(x)) > 0) {
+        xup <- x
+        xup@result <- x@result[which(x@result$NES > 0),]
+        if (nrow(as.data.frame(xup)) > 0) {
+          p <- dotplot(xup, showCategory = 10, font.size = 12, title = "genes up in GO GSEA") # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[["GO"]][["GSEAup"]] <- p
+        }
+        xdn <- x
+        xdn@result <- x@result[which(x@result$NES < 0),]
+        if (nrow(as.data.frame(xdn)) > 0) {
+          p <- dotplot(xdn, showCategory = 10, font.size = 12, title = "genes down in GO GSEA") # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[["GO"]][["GSEAdn"]] <- p
+        }
+        if (plot_hills) {
+          n_enrich <- nrow(as.data.frame(x))
+          n_enrich <- ifelse(n_enrich < max_plot_cats, n_enrich, max_plot_cats)
+          for (geneset in 1:n_enrich) {
+            p <- gseaplot2(x, geneSetID = geneset, title = paste(as.data.frame(x)[geneset, c("ID", "Description")], collapse = ": "), color = "#004488", base_size = 12, rel_heights = c(1.5, 0.5, 0.5), pvalue_table = F) # + theme_classic(base_size = 8) # gseaplot2 returns a gglist; new version, can't set theme afterward
+            print(p)
+            if (geneset %% 10 == 0) { write(paste0("gsego ",geneset, "\n"), stderr()) }
+          }
+        }
+        sheet_name <- "GSEA_GO" # this_contrast forms part of xlsx filename
+        x@result$core_enrichment <- sapply(strsplit(x@result$core_enrichment, "/"), function(x) { y <- bitr(x, fromType = ncbi_key, toType = "SYMBOL", OrgDb = org_db); return(paste(y[,"SYMBOL"],collapse = "/")) })
+        enr_objs[[sheet_name]] <- x
+        x <- as.data.frame(x)
+        xlsx_g[[sheet_name]] <- x
+      }
+    },
+    error = function(e) {
+      print(e)
+    })
+    tmp <- gc()
+    dev.off()
+
+    if (length(xlsx_g) > 0) {
+      write.xlsx(xlsx_g, sub("\\.pdf$", paste0(".", this_contrast_fname, ".go.xlsx"), enr_pdf), colNames = T, rowNames = F)
+    } else {
+      write(paste0("WARNING: no significant enrichments with at least 3 genes found in GO analysis of ", read_sheet), stderr())
+    }
+  }
+
+  ## KEGG ANALYSIS OF SPECIES FOUND ON https://www.genome.jp/kegg/catalog/org_list4.html
+
+  if (kegg_org != "x" & org_db != "x") { # need both kegg_db and org_db here
+
+    pdf(sub("\\.pdf$", paste0(".", this_contrast_fname, ".kegg.pdf"), enr_pdf), height = 150/25.4, width = 150/25.4)
+    xlsx_k <- list()
+    dotplot_list[["KEGG"]] <- list()
+    set.seed(100)
+
+    # CLASSIC LIST-ENRICHMENT
+
+    for (change_dir in c("up", "dn")) {
+      entrez_changed <- get(paste0("entrez_", change_dir))
+      tryCatch({
+        x <- retry(enrichKEGG(entrez_changed, organism = kegg_org, keyType = "ncbi-geneid", universe = entrez_universe, pvalueCutoff = fdr_thresh, qvalueCutoff = fdr_thresh),
+                   when = "cannot read from connection",
+                   max_tries = 5,
+                   interval = 10)
+        x <- if (!is.null(x) & nrow(as.data.frame(x)) > 0) gsfilter(x = x, by = "Count", min = min_ovlp) else x
+        if (nrow(as.data.frame(x)) > 0) {
+          # create excel sheet
+          sheet_name <- paste0("ENR_KEGG_", gene_list_name_ext, "GENES_", toupper(change_dir))
+          sheet_name <- substr(sheet_name, 1, 30)
+          x@result$geneID <- sapply(strsplit(x@result$geneID, "/"), function(x) { y <- bitr(x, fromType = ncbi_key, toType = "SYMBOL", OrgDb = org_db); return(paste(y[,"SYMBOL"],collapse = "/")) })
+          enr_objs[[sheet_name]] <- x
+          y <- as.data.frame(x)
+          xlsx_k[[sheet_name]] <- y
+          # plot
+          x@result$Description <- gsub(" - [A-Z].*$", "", x@result$Description) # remove unnecessary inclusion of genus/species and source of annotation for plotting
+          # dotplot: by default, x-coord is GeneRatio, the fraction of sig genes in the category
+          p <- dotplot(x, showCategory = 10, font.size = 12, title = paste0("genes ", change_dir, " in ", this_contrast, ", KEGG list enrichment"))
+          print(p)
+          dotplot_list[["KEGG"]][[change_dir]] <- p
+        }
+      },
+      error = function(e) {
+        print(e)
+      })
+      tmp <- gc() # garbage collection
+    }
+
+    # in the enrichXX result, instead of count, one could compute enrichment value: sapply(paste0("(",x@result$GeneRatio,")/(",x@result$BgRatio,")"), function(x) eval(str2expression(x)))
+    # do if asked
+
+    # GSEA-STYLE ENRICHMENT
+
+    tryCatch({
+      if (!do_gsea) {
+        x <- data.frame()
+        print("INFO: GSEA not chosen for KEGG")
+      } else if (ranking_col == "xxxxxxxxxx") {
+        print("INFO: no ranking column was specified, skipping GSEA for KEGG")
+      } else if (length(table(gene_list_entrez)) < 0.1*length(gene_list_entrez)) {
+        # many equal ranks, probably indicative of 0s and 1s, so gsea won't work
+        x <- data.frame()
+        print("WARNING: Many equal ranks, number of unique rank values < 10% of the overal list length")
+      } else {
+        # do gsea calculations in a separate R process to prevent accumulation of temporary objects in memory
+        x <- r(function(gene_list_entrez, kegg_org, fdr_thresh) {
+          library(clusterProfiler)
+          library(retry)
+          options(timeout = 600)
+          x <- retry(gseKEGG(gene_list_entrez, organism = kegg_org, keyType = "ncbi-geneid", eps = 0, pvalueCutoff = fdr_thresh, BPPARAM = BiocParallel::MulticoreParam(workers = 4)),
+                     when = "cannot read from connection",
+                     max_tries = 5,
+                     interval = 10)
+          x
+        },
+        args = list(gene_list_entrez = gene_list_entrez, kegg_org = kegg_org, fdr_thresh = fdr_thresh))
+      }
+      if (nrow(as.data.frame(x)) > 0) {
+
+        # create excel sheet
+        sheet_name <- "GSEA_KEGG"
+        x@result$core_enrichment <- sapply(strsplit(x@result$core_enrichment, "/"), function(x) { y <- bitr(x, fromType = ncbi_key, toType = "SYMBOL", OrgDb = org_db); return(paste(y[,"SYMBOL"],collapse = "/")) })
+        x@result$Description <- gsub(" - [A-Z].*$", "", x@result$Description) # remove unnecessary inclusion of genus/species and source of annotation
+        enr_objs[[sheet_name]] <- x
+        y <- as.data.frame(x)
+        xlsx_k[[sheet_name]] <- y
+
+        # plots
+        xup <- x
+        xup@result <- x@result[which(x@result$NES > 0),]
+        if (nrow(as.data.frame(xup)) > 0) {
+          p <- dotplot(xup, showCategory = 10, font.size = 12, title = "genes up in KEGG GSEA") # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[["KEGG"]][["GSEAup"]] <- p
+        }
+        xdn <- x
+        xdn@result <- x@result[which(x@result$NES < 0),]
+        if (nrow(as.data.frame(xdn)) > 0) {
+          p <- dotplot(xdn, showCategory = 10, font.size = 12, title = "genes down in KEGG GSEA") # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[["KEGG"]][["GSEAdn"]] <- p
+        }
+        if (plot_hills) {
+          n_enrich <- nrow(as.data.frame(x))
+          n_enrich <- ifelse(n_enrich < max_plot_cats, n_enrich, max_plot_cats)
+          for (geneset in 1:n_enrich) {
+            p <- gseaplot2(x, geneSetID = geneset, title = paste(as.data.frame(x)[geneset, c("ID", "Description")], collapse = ": "), color = "#004488", base_size = 12, rel_heights = c(1.5, 0.5, 0.5), pvalue_table = F) # + theme_classic(base_size = 8) # gseaplot2 returns a gglist; new version, can't set theme afterward
+            print(p)
+            if (geneset %% 10 == 0) { write(paste0("gsekegg ",geneset, "\n"), stderr()) }
+          }
+        }
+      }
+    },
+    error = function(e) {
+      print(e)
+    })
+    tmp <- gc() # garbage collection
+
+    dev.off()
+    if (length(xlsx_k) > 0) {
+      write.xlsx(xlsx_k, sub("\\.pdf$", paste0(".", this_contrast_fname, ".kegg.xlsx"), enr_pdf), colNames = T, rowNames = F)
+    } else {
+      write(paste0("WARNING: no significant enrichments with at least 3 genes found in KEGG analysis of ", read_sheet), stderr())
+    }
+  }
+
+
+
+
+  ### ENRICHMENT ANALYSES IN MSIG DATABASE SUBSETS (AND MAYBE USER SPEC LISTS?)
+
+  msig_cats <- if (msig_org != "x") msig_cats0 else c()
+  #msig_cats <- if (msig_org != "x") c("C2", "C3", "C5", "H") else c() # C2: misc lists curated from papers; C3: regulatory; C5: ontologies and pathways; H: hallmark lists
+  msig_cats <- if (params_user_gene_lists_file != "") c(msig_cats, "user") else msig_cats # treat user list as if in msigdb
+
+  for (msig_cat in msig_cats) {
+    
+    if (msig_cat == "user") {
+      user_lists_df <- read.table(file = params_user_gene_lists_file, header = T, sep = "\t", quote = "\"", fill = T, strip.white = T) # file should be tab delimited, lists in columns, list name as header, so probably many empty cells
+      colnames(user_lists_df) <- gsub(" ", "_", colnames(user_lists_df))
+      # CREATE THE USER TERM2GENE DF HERE.
+      t2g <- data.frame()
+      for (gene_list_name in colnames(user_lists_df)) {
+        t2g_tmp <- user_lists_df[,gene_list_name]
+        t2g_tmp <- t2g_tmp[which(t2g_tmp != "" & !is.na(t2g_tmp))]
+        t2g <- rbind(t2g, data.frame(term = rep(gene_list_name, length(t2g_tmp)), gene = t2g_tmp, stringsAsFactors = F))
+      }
+    } else {
+      #  CREATE MSIG ONE ONCE.
+      enr_annot <- msigdbr::msigdbr(species = msig_org, collection = msig_cat, subcollection = NULL)
+      t2g <- data.frame(TERM = enr_annot$gs_name, GENE = enr_annot$gene_symbol, stringsAsFactors = F)
+    }
+
+    ## MSIGDB ANALYSIS IN SUBSETS
+
+    pdf(sub("\\.pdf$", paste0(".", this_contrast_fname, ".", msig_cat, ".pdf"), enr_pdf), height = 150/25.4, width = 150/25.4)
+    xlsx_msig <- list()
+    dotplot_list[[msig_cat]] <- list()
+    set.seed(100)
+
+    # CLASSIC LIST ENRICHMENT ANALYSIS
+
+    for (change_dir in c("up", "dn")) {
+      symbol_changed <- get(paste0("symbol_", change_dir))
+      tryCatch({
+        #enr_annot <- msigdbr::msigdbr(species = msig_org, collection = msig_cat, subcollection = NULL)
+        x <- enricher(gene = symbol_changed, universe = symbol_universe, pvalueCutoff = fdr_thresh, qvalueCutoff = fdr_thresh, TERM2GENE = t2g)
+                #TERM2GENE = data.frame(TERM = enr_annot$gs_name, GENE = enr_annot$gene_symbol, stringsAsFactors = F))
+        x <- if (!is.null(x) & nrow(as.data.frame(x)) > 0) gsfilter(x = x, by = "Count", min = min_ovlp) else x
+        if (nrow(as.data.frame(x)) > 0) {
+          p <- dotplot(x, showCategory = 10, font.size = 12, title = paste0("genes ", change_dir, " in ", this_contrast, ", ", msig_cat, " list enrichment"))
+          print(p)
+          dotplot_list[[msig_cat]][[change_dir]] <- p
+          sheet_name <- paste0("ENR_", msig_cat, "_", gene_list_name_ext, "GENES_", toupper(change_dir))
+          sheet_name <- substr(sheet_name, 1, 30)
+          xlsx_msig[[sheet_name]] <- as.data.frame(x)
+          enr_objs[[sheet_name]] <- x
+        }
+      },
+      error = function(e) {
+        print(e)
+      })
+    }
+    tmp <- gc() # garbage collection
+
+    # GSEA-STYLE ANALYSIS
+
+    tryCatch({
+      #enr_annot <- msigdbr(species = msig_org, category = msig_cat, subcategory = NULL) # can use entrez_gene
+      if (!do_gsea) {
+        x <- data.frame()
+        print("INFO: GSEA not chosen for MSigDb")
+      } else if (ranking_col == "xxxxxxxxxx") {
+        print("INFO: no ranking column was specified, skipping GSEA for MSigDb")
+      } else if (length(table(gene_list_sym)) < 0.1*length(gene_list_sym)) {
+        # many equal ranks, probably indicative of 0s and 1s, so gsea won't work
+        x <- data.frame()
+        print("WARNING: Many equal ranks in gene_list_sym, number of unique rank values < 10% of the overal list length")
+      } else {
+        # do gsea calculations in a separate R process to prevent accumulation of temporary objects in memory
+        x <- r(function(gene_list_sym, t2g, fdr_thresh) {
+          library(clusterProfiler)
+          library(msigdbr)
+          GSEA(geneList = gene_list_sym, TERM2GENE = t2g,
+               #TERM2GENE = data.frame(TERM = enr_annot$gs_name, GENE = enr_annot$gene_symbol, stringsAsFactors = F),
+               pvalueCutoff = fdr_thresh, eps = 0, BPPARAM = BiocParallel::MulticoreParam(workers = 4))
+        },
+        args = list(gene_list_sym = gene_list_sym, t2g = t2g, fdr_thresh = fdr_thresh))
+      }
+      if (nrow(as.data.frame(x)) > 0) {
+        xup <- x
+        xup@result <- x@result[which(x@result$NES > 0),]
+        if (nrow(as.data.frame(xup)) > 0) {
+          p <- dotplot(xup, showCategory = 10, font.size = 12, title = paste0("genes up in ", msig_cat, " GSEA")) # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[[msig_cat]][["GSEAup"]] <- p
+        }
+        xdn <- x
+        xdn@result <- x@result[which(x@result$NES < 0),]
+        if (nrow(as.data.frame(xdn)) > 0) {
+          p <- dotplot(xdn, showCategory = 10, font.size = 12, title = paste0("genes down in ", msig_cat, " GSEA")) # default x-coord is GeneRatio, fraction of the *geneset* (NOT frac of sig genes) in the leading edge
+          print(p)
+          dotplot_list[[msig_cat]][["GSEAdn"]] <- p
+        }
+        if (plot_hills) {
+          n_enrich <- nrow(as.data.frame(x))
+          n_enrich <- ifelse(n_enrich < max_plot_cats, n_enrich, max_plot_cats)
+          for (geneset in 1:n_enrich) {
+            p <- gseaplot2(x, geneSetID = geneset, title = gsub("_", " ", as.data.frame(x)[geneset, "Description"]), color = "#004488", base_size = 12, rel_heights = c(1.5, 0.5, 0.5), pvalue_table = F) # + theme_classic(base_size = 8) # gseaplot2 returns a gglist; new version, can't set theme afterward
+            print(p)
+            if (geneset %% 10 == 0) { write(paste0(msig_cat, " ",geneset, "\n"), stderr()) }
+          }
+        }
+        sheet_name <- paste0("GSEA_", msig_cat)
+        xlsx_msig[[sheet_name]] <- as.data.frame(x)
+        enr_objs[[sheet_name]] <- x
+      }
+    },
+    error = function(e) {
+      print(e)
+    })
+    tmp <- gc() # garbage collection
+
+    dev.off()
+    if (length(xlsx_msig) > 0) {
+      write.xlsx(xlsx_msig, sub("\\.pdf$", paste0(".", this_contrast_fname, ".", msig_cat, ".xlsx"), enr_pdf), colNames = T, rowNames = F)
+    } else {
+      write(paste0("WARNING: no significant enrichments with at least 3 genes found in MSigDb ", msig_cat, " analysis of ", read_sheet), stderr())
+    }
+  }
+  save(enr_objs, file = sub("\\.pdf$", paste0(".", this_contrast_fname, ".enr_objs.rda"), enr_pdf))
+  enr_objs <- list()
+  tmp <- gc()
+
+  ## for the current contrast, create contrast-genelist tabs
+  #enrich_tab_child <- file.path(params_rmd_dir, "..", "..", "enrichment_pipeline", "scripts", "enrich_tab_child.Rmd")
+  #    if (!file.exists(enrich_tab_child)) {
+  #      stop("Nested enrichment child not found: ", enrich_tab_child, call. = FALSE)
+  #    }
+  #    cat(knitr::knit_child(enrich_tab_child, quiet = TRUE), sep = "\n")
+
+  # for the current contrast, create sub-tabs for each set of gene lists
+  cat("\n\n\n### ", this_contrast, " {.tabset}\n\n\n") # intermediate tab level
+  for (list_name in names(dotplot_list)) {
+    fig_list <- dotplot_list[[list_name]]
+    message("Rendering enrichment tabs for ", this_contrast, ": ", list_name)
+
+    # check if fig_list is valid
+    if (is.null(fig_list) || length(fig_list) == 0) {
+      cat("no valid plots available for ", list_name, "\n\n")
+      next
+    }
+
+    # ensure all elements are ggplot objects
+    fig_list <- Filter(function(x) inherits(x, "ggplot"), fig_list)
+
+    # if no valid ggplot objects remain, skip
+    if (length(fig_list) == 0) {
+      cat("no valid ggplot objects found for ", list_name, "\n\n")
+      next
+    }
+
+    enrich_tab_child <- file.path(params_rmd_dir, "..", "..", "enrichment_pipeline", "scripts", "enrich_tab_child.Rmd")
+      if (!file.exists(enrich_tab_child)) {
+        stop("Nested enrichment child not found: ", enrich_tab_child, call. = FALSE)
+      }
+      cat(knitr::knit_child(enrich_tab_child, quiet = TRUE), sep = "\n")
+  }
+}
+
+#knitr::knit_exit()
+```
