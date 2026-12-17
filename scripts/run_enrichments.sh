@@ -119,8 +119,11 @@ printf 'PROJ_SCRIPT_DIR=%s\nUSER_GENE_LISTS_FILE=%s\nAUTHOR_DETAILS=%s\n' \
   "$PROJ_SCRIPT_DIR" "$USER_GENE_LISTS_FILE" "$AUTHOR_DETAILS"
 printf 'Output HTML: %s\n' "$OUTPUT_HTML"
 
-# Preserve the existing HPC container module and caller-supplied image.
-module load singularity/4.1.0
+# Load HPC container module if modules available
+if command -v module >/dev/null 2>&1; then
+  module load singularity/4.1.0
+fi
+
 cleanup() {
   module unload singularity/4.1.0 >/dev/null 2>&1 || true
 }
@@ -131,7 +134,7 @@ if command -v singularity >/dev/null 2>&1; then
 elif command -v apptainer >/dev/null 2>&1; then
   CONTAINER_RUNTIME=apptainer
 else
-  printf 'Neither singularity nor apptainer is available after loading singularity/4.1.0.\n' >&2
+  printf 'Neither singularity nor apptainer is available\n' >&2
   exit 69
 fi
 
