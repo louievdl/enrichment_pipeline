@@ -138,11 +138,16 @@ else
   exit 69
 fi
 
+# set a mount-point two directory levels deep toward the singularity image
+IFS='/' read -ra parts <<< "$IMAGE_PATH"
+BIND_POINT="/${parts[1]}/${parts[2]}"
+
+# invoke image with script
 "$CONTAINER_RUNTIME" exec \
   --bind "${HOME}:${HOME}:rw" \
   --bind "${WORKING_DIR}:${WORKING_DIR}:rw" \
   --bind /run:/run \
-  --bind /uoa/scratch:/uoa/scratch:rw \
+  --bind $BIND_POINT:$BIND_POINT:rw \
   --bind /tmp:/tmp:rw \
   --pwd "$WORKING_DIR" \
   --home "$HOME" \
