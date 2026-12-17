@@ -27,8 +27,8 @@ params:
   org_db: "org.Xtropicalis.eg.db"
   ncbi_key: "GID"
   enr_pdf: "../results/enrichment/enr.pdf"
-  rmd_dir: "/uoa/scratch/shared/cgebm/cgebm_pipelines"
-  proj_scripts_dir: "/uoa/home/s01lv1/sharedscratch/projects_reported/CGEBMPxxxA/scripts"
+  rmd_dir: "/scratch/shared/lvl_pipelines"
+  proj_scripts_dir: "/home/xxxx/projects/yyyy/scripts"
   user_gene_lists_file: ""
 abstract2: ""
 ---
