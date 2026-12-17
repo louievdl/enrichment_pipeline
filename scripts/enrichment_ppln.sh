@@ -166,14 +166,37 @@ write_config USER_GENE_LISTS_FILE "$USER_GENE_LISTS_FILE"
 printf 'Configuration written to %s\n' "$CONFIG_OUT_FILE"
 cat "$CONFIG_OUT_FILE"
 
-SBATCH_ARGS=(
-  --parsable
-  "--error=${RUN_OUTPUT_DIR}/enr_err_%j"
-  "--output=${RUN_OUTPUT_DIR}/enr_out_%j"
-  --partition=uoa-compute-priority
-  --time=24:00:00
-  --mem-per-cpu=80G
-)
+# choose process launcher and set scheduler args if any
+# note for SGE and like systems, need -cwd to mimic slurm behaviour, starting in the current wd
+PROCESS_LAUNCHER=""
+SCHEDULER_ARGS=()
+if command -v sbatch >&2; then
+  PROCESS_LAUNCHER="sbatch"
+  SCHEDULER_ARGS=(
+    --parsable
+    "--error=${RUN_OUTPUT_DIR}/enr_err_%j"
+    "--output=${RUN_OUTPUT_DIR}/enr_out_%j"
+    --partition=compute
+    --time=24:00:00
+    --mem-per-cpu=80G
+  )
+elif command -v qsub >&2; then
+  PROCESS_LAUNCHER="qsub"
+  SCHEDULER_ARGS=(
+    -terse
+    -cwd
+    -e "${RUN_OUTPUT_DIR}/enr_err_\$JOB_ID"
+    -o "${RUN_OUTPUT_DIR}/enr_out_\$JOB_ID"
+    -q eddie
+    -l h_rt=24:00:00
+    -l h_vmem=80G
+  )
+else
+  PROCESS_LAUNCHER="bash"
+  SCHEDULER_ARGS=()
+fi
+
+
 JOB_COMMAND=(
   "$RUN_SCRIPT"
   "$TT_XLSX" "$SYMBOL_COL" "$LFC_COL" "$LFC_THRESHOLD"
@@ -184,7 +207,18 @@ JOB_COMMAND=(
   "$USER_GENE_LISTS_FILE"
 )
 
-ENR_JOB_ID=$(sbatch "${SBATCH_ARGS[@]}" "${JOB_COMMAND[@]}")
-if [[ -z "$ENR_JOB_ID" ]]; then printf 'sbatch did not return an enrichment job ID.\n' >&2; exit 74; fi
-write_config ENR_JOB_ID "$ENR_JOB_ID"
-printf 'Enrichment analysis submitted as Slurm job %s.\n' "$ENR_JOB_ID"
+if [[ "$PROCESS_LAUNCHER" == "bash" ]]; then
+  "${PROCESS_LAUNCHER}" "${JOB_COMMAND[@]}" \
+    >"${RUN_OUTPUT_DIR}/enr_out_local" \
+    2>"${RUN_OUTPUT_DIR}/enr_err_local"
+  ENR_JOB_ID="local"
+else
+  ENR_JOB_ID=$("$PROCESS_LAUNCHER" "${SCHEDULER_ARGS[@]}" "${JOB_COMMAND[@]}")
+  if [[ -z "$ENR_JOB_ID" ]]; then
+    printf 'scheduler did not return an enrichment job ID.\n' >&2
+    exit 74
+  fi
+  write_config ENR_JOB_ID "$ENR_JOB_ID"
+  printf 'Enrichment analysis submitted as job %s.\n' "$ENR_JOB_ID"
+fi
+  
