@@ -26,8 +26,8 @@ Options:
   -U FILE   Optional user-defined gene-list file [empty]
   -h        Show help
 
-The output directory must not already exist. This preserves the pipeline's
-original safeguard against overwriting enrichment results.
+The output directory must not already exist. This
+safeguards against overwriting enrichment results.
 USAGE
 }
 
